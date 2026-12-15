@@ -49,6 +49,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <numeric>
@@ -334,6 +335,9 @@ struct coreConfigurables : o2::framework::ConfigurableGroup {
 
   // test the possibility of refitting with material corrections (DCA Fitter option)
   o2::framework::Configurable<bool> refitWithMaterialCorrection{"refitWithMaterialCorrection", false, "do refit after material corrections were applied"};
+
+  // enable old convariance matrix calculation until this has been fully tested
+  o2::framework::Configurable<bool> useOldModeDCAFitter{"useOldModeDCAFitter", true, "Use old mode for DCA fitter?"};
 };
 
 // strangenessBuilder: V0 building options
@@ -341,6 +345,7 @@ struct v0Configurables : o2::framework::ConfigurableGroup {
   std::string prefix = "v0BuilderOpts";
   o2::framework::Configurable<bool> generatePhotonCandidates{"generatePhotonCandidates", false, "generate gamma conversion candidates (V0s using TPC-only tracks)"};
   o2::framework::Configurable<bool> moveTPCOnlyTracks{"moveTPCOnlyTracks", true, "if dealing with TPC-only tracks, move them according to TPC drift / time info"};
+  o2::framework::Configurable<bool> useSideBasedCorrection{"useSideBasedCorrection", false, "when moving TPC-only tracks, use TPC side flags (with legacy fallback) instead of tgl sign"};
 
   // baseline conditionals of V0 building
   o2::framework::Configurable<int> minCrossedRows{"minCrossedRows", 50, "minimum TPC crossed rows for daughter tracks"};
@@ -449,10 +454,7 @@ struct eventSelectOpts : o2::framework::ConfigurableGroup {
 class BuilderModule
 {
  public:
-  BuilderModule()
-  {
-    // constructor
-  }
+  BuilderModule() = default;
 
   template <typename TCollision>
   bool isCollisionAccepted(TCollision collision)
@@ -509,7 +511,7 @@ class BuilderModule
   o2::pwglf::strangenessBuilderHelper straHelper;
 
   // for handling TPC-only tracks (photons)
-  int mRunNumber;
+  int mRunNumber{};
   o2::aod::common::TPCVDriftManager mVDriftMgr;
 
   // for establishing CascData/KFData/TraCascData interlinks
@@ -565,37 +567,37 @@ class BuilderModule
     bool isPhysicalPrimary = false;
     int processPositive = -1;
     int processNegative = -1;
-    std::array<float, 3> xyz;
-    std::array<float, 3> posP;
-    std::array<float, 3> negP;
-    std::array<float, 3> momentum;
+    std::array<float, 3> xyz{};
+    std::array<float, 3> posP{};
+    std::array<float, 3> negP{};
+    std::array<float, 3> momentum{};
   };
   mcV0info thisInfo;
   //*+-+*+-+*+-+*+-+*+-+*+-+*+-+*+-+*+-+*+-+*
   // Helper struct to contain CascMCCore information prior to filling
   struct mcCascinfo {
-    int label;
-    int motherLabel;
-    int mcCollision;
-    int pdgCode;
-    int pdgCodeMother;
-    int pdgCodeV0;
-    int pdgCodePositive;
-    int pdgCodeNegative;
-    int pdgCodeBachelor;
-    bool isPhysicalPrimary;
+    int label{};
+    int motherLabel{};
+    int mcCollision{};
+    int pdgCode{};
+    int pdgCodeMother{};
+    int pdgCodeV0{};
+    int pdgCodePositive{};
+    int pdgCodeNegative{};
+    int pdgCodeBachelor{};
+    bool isPhysicalPrimary{};
     int processPositive = -1;
     int processNegative = -1;
     int processBachelor = -1;
-    std::array<float, 3> xyz;
-    std::array<float, 3> lxyz;
-    std::array<float, 3> posP;
-    std::array<float, 3> negP;
-    std::array<float, 3> bachP;
-    std::array<float, 3> momentum;
-    int mcParticlePositive;
-    int mcParticleNegative;
-    int mcParticleBachelor;
+    std::array<float, 3> xyz{};
+    std::array<float, 3> lxyz{};
+    std::array<float, 3> posP{};
+    std::array<float, 3> negP{};
+    std::array<float, 3> bachP{};
+    std::array<float, 3> momentum{};
+    int mcParticlePositive{};
+    int mcParticleNegative{};
+    int mcParticleBachelor{};
   };
   mcCascinfo thisCascInfo;
   //*+-+*+-+*+-+*+-+*+-+*+-+*+-+*+-+*+-+*+-+*
@@ -824,10 +826,15 @@ class BuilderModule
     // Set option to refit with material corrections
     straHelper.fitter.setRefitWithMatCorr(baseOpts.refitWithMaterialCorrection.value);
 
+    // set option to enabled the old mode
+    straHelper.fitter.setOldMode(baseOpts.useOldModeDCAFitter.value);
+
     // Initialise the RCTFlagsChecker
     if (eventSelectOpts.cfgApplyRCTrequirement) {
       rctFlagsChecker.init(eventSelectOpts.cfgRCTLabel.value, eventSelectOpts.cfgCheckZDC, eventSelectOpts.cfgTreatLimitedAcceptanceAsBad);
     }
+
+    mVDriftMgr.setUseSideBasedCorrection(v0BuilderOpts.useSideBasedCorrection.value);
   }
 
   // for sorting
@@ -842,6 +849,30 @@ class BuilderModule
                        [&v](std::size_t i1, std::size_t i2) { return v[i1].collisionId < v[i2].collisionId; });
     }
     return idx;
+  }
+
+  // Feed the V-drift manager from the aod::TpcCalibCCDBObjects column when the BC table
+  // carries it, else fall back to a CCDB query. Lets migrated and un-migrated tasks share
+  // this module unchanged.
+  template <typename TBCs, typename TCollision>
+  void updateVDrift(TCollision const& collision)
+  {
+    auto const& bc = collision.template bc_as<TBCs>();
+    if constexpr (requires { bc.vdriftTgl(); }) {
+      mVDriftMgr.update(bc.vdriftTgl());
+    } else {
+      mVDriftMgr.update(bc.timestamp());
+    }
+  }
+
+  // Overload for tasks whose BC table carries the V-drift CCDB column: nothing in here
+  // needs a CCDB manager any more, so they need not own one.
+  template <typename TCollisions, typename TBCs>
+  bool initCCDB(TBCs const& bcs, TCollisions const& collisions)
+  {
+    static_assert(requires(typename TBCs::iterator bc) { bc.vdriftTgl(); }, "initCCDB without a CCDB manager needs a BC table joined with aod::TpcCalibCCDBObjects");
+    std::nullptr_t noCCDB{};
+    return initCCDB<TCollisions>(noCCDB, bcs, collisions);
   }
 
   template <typename TCollisions, typename TCCDB, typename TBCs>
@@ -872,8 +903,12 @@ class BuilderModule
 
     if (v0BuilderOpts.generatePhotonCandidates.value && v0BuilderOpts.moveTPCOnlyTracks.value) {
       // initialize only if needed, avoid unnecessary CCDB calls
-      mVDriftMgr.init(&ccdb->instance());
-      mVDriftMgr.update(timestamp);
+      if constexpr (requires { bc.vdriftTgl(); }) {
+        mVDriftMgr.update(bc.vdriftTgl());
+      } else {
+        mVDriftMgr.init(&ccdb->instance());
+        mVDriftMgr.update(timestamp);
+      }
     }
 
     return true;
@@ -1021,7 +1056,7 @@ class BuilderModule
             // handle TPC-only tracks properly (photon conversions)
             if (v0BuilderOpts.moveTPCOnlyTracks) {
               if (collision.has_bc()) {
-                mVDriftMgr.update(collision.template bc_as<aod::BCsWithTimestamps>().timestamp());
+                updateVDrift<TBCs>(collision);
               }
               if (isPosTPCOnly) {
                 // Nota bene: positive is TPC-only -> this entire V0 merits treatment as photon candidate
@@ -1227,7 +1262,7 @@ class BuilderModule
     sorted_v0 = sort_indices(v0List, (baseOpts.mc_findableMode.value > 0));
 
     // Cascade part if cores are requested, skip otherwise
-    if (baseOpts.mEnabledTables[kStoredCascCores] || baseOpts.mEnabledTables[kStoredKFCascCores]) {
+    if (baseOpts.mEnabledTables[kStoredCascCores] || baseOpts.mEnabledTables[kStoredKFCascCores] || baseOpts.mEnabledTables[kStoredTraCascCores]) {
       if (baseOpts.mc_findableMode.value < 2) {
         // simple passthrough: copy existing cascades to build list
         for (const auto& cascade : cascades) {
@@ -1498,7 +1533,7 @@ class BuilderModule
           continue;
         }
         if (v0BuilderOpts.generatePhotonCandidates && v0BuilderOpts.moveTPCOnlyTracks && collision.has_bc()) {
-          mVDriftMgr.update(collision.template bc_as<aod::BCsWithTimestamps>().timestamp());
+          updateVDrift<TBCs>(collision);
         }
       }
       auto const& posTrack = tracks.rawIteratorAt(v0.posTrackId);
@@ -1676,8 +1711,8 @@ class BuilderModule
         }
         if (baseOpts.mEnabledTables[kV0TraPosAtIUs]) {
           // for tracking studies
-          std::array<float, 3> positivePositionIU;
-          std::array<float, 3> negativePositionIU;
+          std::array<float, 3> positivePositionIU{};
+          std::array<float, 3> negativePositionIU{};
           o2::track::TrackPar positiveTrackParam = getTrackPar(posTrack);
           o2::track::TrackPar negativeTrackParam = getTrackPar(negTrack);
           positiveTrackParam.getXYZGlo(positivePositionIU);
@@ -2736,7 +2771,7 @@ class BuilderModule
 
       // recalculate DCAxy, DCAz with strange track
       auto strangeTrackParCov = getTrackParCov(strangeTrack);
-      std::array<float, 2> dcaInfo;
+      std::array<float, 2> dcaInfo{};
       strangeTrackParCov.setPID(o2::track::PID::XiMinus); // FIXME: not OK for omegas
       o2::base::Propagator::Instance()->propagateToDCABxByBz({pvX, pvY, pvZ}, strangeTrackParCov, 2.f, straHelper.fitter.getMatCorrType(), &dcaInfo);
       straHelper.cascade.cascadeDCAxy = dcaInfo[0];
@@ -2772,7 +2807,7 @@ class BuilderModule
         // interlink always produced if base core table generated
         traCascIndices[cascade.globalIndex()] = products.tracascdata.lastIndex();
       }
-      if (baseOpts.mEnabledTables[kCascCovs]) {
+      if (baseOpts.mEnabledTables[kTraCascCovs]) {
         std::array<float, o2::track::kLabCovMatSize> traCovMat = {0.};
         strangeTrackParCov.getCovXYZPxPyPzGlo(traCovMat);
         float traCovMatArray[o2::track::kLabCovMatSize];
@@ -2780,7 +2815,7 @@ class BuilderModule
           traCovMatArray[ii] = traCovMat[ii];
         }
         products.tracasccovs(traCovMatArray);
-        histos.fill(HIST("hTableBuildingStatistics"), kCascCovs);
+        histos.fill(HIST("hTableBuildingStatistics"), kTraCascCovs);
       }
 
       //_________________________________________________________
@@ -2832,6 +2867,16 @@ class BuilderModule
       }
     }
     return returnValue;
+  }
+
+  //__________________________________________________
+  // Overload for tasks sourcing every conditions object from CCDB columns; see initCCDB above.
+  template <typename THistoRegistry, typename TCollisions, typename TMCCollisions, typename TV0s, typename TCascades, typename TTrackedCascades, typename TTracks, typename TBCs, typename TMCParticles, typename TProducts>
+  void dataProcess(THistoRegistry& histos, TCollisions const& collisions, TMCCollisions const& mccollisions, TV0s const& v0s, TCascades const& cascades, TTrackedCascades const& trackedCascades, TTracks const& tracks, TBCs const& bcs, TMCParticles const& mcParticles, TProducts& products)
+  {
+    static_assert(requires(typename TBCs::iterator bc) { bc.vdriftTgl(); }, "dataProcess without a CCDB manager needs a BC table joined with aod::TpcCalibCCDBObjects");
+    std::nullptr_t noCCDB{};
+    dataProcess(noCCDB, histos, collisions, mccollisions, v0s, cascades, trackedCascades, tracks, bcs, mcParticles, products);
   }
 
   //__________________________________________________

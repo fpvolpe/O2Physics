@@ -22,10 +22,10 @@
 #include <string>
 #include <vector>
 
-void checkSkimming(std::string original_path = "AnalysisResults.root", std::string skimmed_path = "AnalysisResults_skimmed.root", TFile* outputFile = nullptr, bool skipDownscaled = true)
+void checkSkimming(const std::string& original_path = "AnalysisResults.root", const std::string& skimmed_path = "AnalysisResults_skimmed.root", TFile* outputFile = nullptr, bool skipDownscaled = true)
 {
   gStyle->SetOptStat(0);
-  std::string runNumber = "";
+  std::string runNumber;
   std::regex re("/5[0-9]*");
   std::smatch match;
   if (std::regex_search(original_path, match, re)) {
@@ -57,7 +57,7 @@ void checkSkimming(std::string original_path = "AnalysisResults.root", std::stri
 
   // Find the bins corresponding to the desired labels
   std::vector<double> selected_bins1, selected_bins2;
-  for (auto lab : labels) {
+  for (const auto& lab : labels) {
     int bin1 = hist1->GetXaxis()->FindBin(lab.c_str());
     if (bin1 == -1) {
       std::cerr << "Error: Label " << lab << " not found in histogram 1." << std::endl;
@@ -87,7 +87,7 @@ void checkSkimming(std::string original_path = "AnalysisResults.root", std::stri
   TH1D hRatio("hRatio", (runNumber + ";;Skimmed / Original").data(), labels.size(), 0, labels.size());   // Histogram for the ratio of the two
 
   // Fill the histograms
-  for (int i = 0; i < labels.size(); i++) {
+  for (std::size_t i = 0; i < labels.size(); i++) {
     hOriginal.SetBinContent(i + 1, selected_bins1[i]);
     hSkimmed.SetBinContent(i + 1, selected_bins2[i]);
     hOriginal.GetXaxis()->SetBinLabel(i + 1, labels[i].c_str());
@@ -104,7 +104,7 @@ void checkSkimming(std::string original_path = "AnalysisResults.root", std::stri
   }
 }
 
-void checkSkimming(std::string listName = "period.txt", bool skipDownscaled = true)
+void checkSkimming(const std::string& listName = "period.txt", bool skipDownscaled = true)
 {
   std::string periodName = listName.substr(0, listName.find_last_of('.'));
   std::ifstream file(listName);
@@ -124,7 +124,7 @@ void checkSkimming(std::string listName = "period.txt", bool skipDownscaled = tr
     std::string original_path = line.substr(0, pos);
     std::string skimmed_path = line.substr(pos + 1);
     checkSkimming(original_path, skimmed_path, outputFile, skipDownscaled);
-    TH1* hRatio = (TH1*)gDirectory->Get("hRatio");
+    TH1* hRatio = dynamic_cast<TH1*>(gDirectory->Get("hRatio"));
     hRatio->Draw();
     std::string suffix = counter == 0 ? "(" : (counter == lineCounter - 1 ? ")" : "");
     c1.Print((periodName + ".pdf" + suffix).data());
